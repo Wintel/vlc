@@ -566,7 +566,9 @@ static void bluraySendBackgroundImage(vlc_object_t *p_obj,
     p += width * height;
     memset(p, 0x80, width * height / 2);
 
-    es_out_Send(p_dst_out, p_es, p_block);
+    const size_t bytes = p_block->i_buffer;
+    if (es_out_Send(p_dst_out, p_es, p_block) == VLC_SUCCESS)
+        msg_Dbg(p_obj, "BD-J background frame bytes=%zu", bytes);
     es_out_SetPCR(p_dst_out, pts);
 }
 
@@ -1182,6 +1184,7 @@ typedef struct
         es_out_id_t *p_video_es;
         vlc_tick_t background_start;
         vlc_tick_t next_background_pts;
+        vlc_tick_t last_background_pts;
         size_t channels[MAX_OVERLAY];
     } overlay;
     es_out_t es_out;
@@ -1464,6 +1467,11 @@ static int bluray_esOutControl(es_out_t *p_out, input_source_t *in, int i_query,
                     bluraySendBackgroundImage(esout_priv->p_obj, esout_priv->p_dst_out,
                                               esout_priv->overlay.p_video_es, pts);
                     esout_priv->overlay.next_background_pts = pts + BD_BACKGROUND_INTERVAL;
+                    /* Once the cache is primed, vout redisplays the last picture
+                     * when the overlay changes. There is no video to decode. */
+                    vlc_tick_t cache = VLC_TICK_FROM_MS(var_InheritInteger(esout_priv->p_obj, "disc-caching"));
+                    esout_priv->overlay.last_background_pts = VLC_TICK_0 + cache
+                                                            + 3 * BD_BACKGROUND_INTERVAL;
                 }
                 es_format_Clean(&fmt);
             }
@@ -3041,7 +3049,8 @@ static void blurayContinueBackground(es_out_t *p_out)
     bluray_esout_priv_t *priv = container_of(p_out, bluray_esout_priv_t, es_out);
     vlc_mutex_lock(&priv->lock);
     vlc_tick_t next = priv->overlay.next_background_pts;
-    if (priv->overlay.p_video_es && next != VLC_TICK_INVALID)
+    if (priv->overlay.p_video_es && next != VLC_TICK_INVALID &&
+        next <= priv->overlay.last_background_pts)
     {
         const vlc_tick_t now = vlc_tick_now();
         const vlc_tick_t deadline = priv->overlay.background_start
