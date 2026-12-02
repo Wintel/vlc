@@ -542,34 +542,32 @@ static void FindMountPoint(char **file)
  * BD-J background video
  *****************************************************************************/
 
+#define BD_BACKGROUND_INTERVAL VLC_TICK_FROM_MS(100)
+
 static void bluraySendBackgroundImage(vlc_object_t *p_obj,
                                       es_out_t *p_dst_out,
                                       es_out_id_t *p_es,
-                                      const video_format_t *p_fmt)
+                                      vlc_tick_t pts)
 {
-    msg_Info(p_obj, "Start background");
+    const unsigned width = 1920, height = 1080;
 
-    assert(p_fmt->i_chroma == VLC_CODEC_I420);
-    block_t *p_block = block_Alloc(p_fmt->i_width * p_fmt->i_height * 3 / 2);
+    block_t *p_block = block_Alloc(width * height * 3 / 2);
     if (!p_block) {
         msg_Err(p_obj, "Error allocating block for background video");
         return;
     }
 
-    // XXX TODO: what would be correct timestamp ???
-    p_block->i_dts = p_block->i_pts = vlc_tick_now() + VLC_TICK_FROM_MS(40);
+    p_block->i_dts = p_block->i_pts = pts;
+    p_block->i_length = BD_BACKGROUND_INTERVAL;
 
     uint8_t *p = p_block->p_buffer;
     // Set I420 black
-    memset(p, 0, p_fmt->i_width * p_fmt->i_height);
-    p += p_fmt->i_width * p_fmt->i_height;
-    memset(p, 0x80, p_fmt->i_width * p_fmt->i_height / 2);
+    memset(p, 0, width * height);
+    p += width * height;
+    memset(p, 0x80, width * height / 2);
 
-    es_out_SetPCR(p_dst_out, p_block->i_dts - VLC_TICK_FROM_MS(40));
-    es_out_Control(p_dst_out, ES_OUT_SET_ES, p_es);
     es_out_Send(p_dst_out, p_es, p_block);
-    es_out_Control( p_dst_out, ES_OUT_VOUT_SET_MOUSE_EVENT, p_es, onMouseEvent, p_obj );
-    es_out_SetPCR(p_dst_out, p_block->i_dts);
+    es_out_SetPCR(p_dst_out, pts);
 }
 
 /*****************************************************************************
@@ -1182,6 +1180,8 @@ typedef struct
     struct
     {
         es_out_id_t *p_video_es;
+        vlc_tick_t background_start;
+        vlc_tick_t next_background_pts;
         size_t channels[MAX_OVERLAY];
     } overlay;
     es_out_t es_out;
@@ -1274,6 +1274,8 @@ static es_out_id_t *bluray_esOutAddUnlocked(bluray_esout_priv_t *esout_priv,
         es_out_Control(esout_priv->p_dst_out, ES_OUT_VOUT_SET_MOUSE_EVENT, p_es,
                        onMouseEvent, p_demux);
         esout_priv->overlay.p_video_es = p_es;
+        if (p_fmt->i_codec != VLC_CODEC_I420)
+            esout_priv->overlay.next_background_pts = VLC_TICK_INVALID;
     }
 
     es_format_Clean(&fmt);
@@ -1308,7 +1310,10 @@ static void bluray_esOutDeleteNonReusedESUnlocked(es_out_t *p_out)
         msg_Info(esout_priv->p_obj, "Trashing unused ES %d", p_pair->fmt.i_id);
 
         if(esout_priv->overlay.p_video_es == p_pair->p_es)
+        {
             esout_priv->overlay.p_video_es = NULL;
+            esout_priv->overlay.next_background_pts = VLC_TICK_INVALID;
+        }
 
         es_out_Del(esout_priv->p_dst_out, p_pair->p_es);
 
@@ -1447,15 +1452,18 @@ static int bluray_esOutControl(es_out_t *p_out, input_source_t *in, int i_query,
                 fmt.i_priority = ES_PRIORITY_NOT_SELECTABLE;
                 fmt.i_id = 0x1011;
                 fmt.i_group = 1;
-                fmt.video.i_frame_rate = 1; fmt.video.i_frame_rate_base = 1;
+                fmt.video.i_frame_rate = 10; fmt.video.i_frame_rate_base = 1;
                 fmt.b_packetized = true;
                 esout_priv->overlay.p_video_es = bluray_esOutAddUnlocked(esout_priv, &fmt);
                 if(esout_priv->overlay.p_video_es)
                 {
-                    bluraySendBackgroundImage(esout_priv->p_obj,
-                                              esout_priv->p_dst_out,
-                                              esout_priv->overlay.p_video_es,
-                                              &fmt.video);
+                    msg_Info(esout_priv->p_obj, "Start paced BD-J background");
+                    esout_priv->overlay.background_start = vlc_tick_now();
+                    es_out_SetPCR(esout_priv->p_dst_out, VLC_TICK_0);
+                    vlc_tick_t pts = VLC_TICK_0 + BD_BACKGROUND_INTERVAL;
+                    bluraySendBackgroundImage(esout_priv->p_obj, esout_priv->p_dst_out,
+                                              esout_priv->overlay.p_video_es, pts);
+                    esout_priv->overlay.next_background_pts = pts + BD_BACKGROUND_INTERVAL;
                 }
                 es_format_Clean(&fmt);
             }
@@ -1552,6 +1560,7 @@ static es_out_t *esOutNew(vlc_object_t *p_obj, es_out_t *p_dst_out, void *priv)
     esout_priv->selected.i_audio_pid = -1;
     esout_priv->selected.i_spu_pid = -1;
     esout_priv->overlay.p_video_es = NULL;
+    esout_priv->overlay.next_background_pts = VLC_TICK_INVALID;
     for(size_t i=0; i<MAX_OVERLAY; i++)
         esout_priv->overlay.channels[i] = VOUT_SPU_CHANNEL_INVALID;
     vlc_mutex_init(&esout_priv->lock);
@@ -1608,6 +1617,8 @@ static void subpictureUpdaterUpdate(subpicture_t *p_subpic,
 
         vlc_spu_regions_push(&p_subpic->regions, p_dst);
     }
+    /* The display caches subpictures by order, even if their pixels change. */
+    ++p_subpic->i_order;
     p_overlay->status = Displayed;
 
     vlc_mutex_unlock(&p_overlay->lock);
@@ -2850,6 +2861,16 @@ static void blurayOnClipUpdate(demux_t *p_demux, uint32_t clip)
     blurayResetStillImage(p_demux);
 }
 
+static bool blurayStopBackground(es_out_t *p_out)
+{
+    bluray_esout_priv_t *priv = container_of(p_out, bluray_esout_priv_t, es_out);
+    vlc_mutex_lock(&priv->lock);
+    bool running = priv->overlay.next_background_pts != VLC_TICK_INVALID;
+    priv->overlay.next_background_pts = VLC_TICK_INVALID;
+    vlc_mutex_unlock(&priv->lock);
+    return running;
+}
+
 static void blurayHandleEvent(demux_t *p_demux, const BD_EVENT *e, bool b_delayed)
 {
     demux_sys_t *p_sys = p_demux->p_sys;
@@ -2871,6 +2892,8 @@ static void blurayHandleEvent(demux_t *p_demux, const BD_EVENT *e, bool b_delaye
     case BD_EVENT_PLAYLIST:
         /* Start of playlist playback (?????.mpls) */
         blurayUpdatePlaylist(p_demux, e->param);
+        if (blurayStopBackground(p_sys->p_out))
+            es_out_Control(p_demux->out, ES_OUT_RESET_PCR);
         if (p_sys->b_pl_playing) {
             /* previous playlist was stopped in middle. flush to avoid delay */
             msg_Info(p_demux, "Stopping playlist playback");
@@ -3013,6 +3036,28 @@ static void blurayHandleOverlays(demux_t *p_demux)
     vlc_mutex_unlock(&p_sys->bdj.lock);
 }
 
+static void blurayContinueBackground(es_out_t *p_out)
+{
+    bluray_esout_priv_t *priv = container_of(p_out, bluray_esout_priv_t, es_out);
+    vlc_mutex_lock(&priv->lock);
+    vlc_tick_t next = priv->overlay.next_background_pts;
+    if (priv->overlay.p_video_es && next != VLC_TICK_INVALID)
+    {
+        const vlc_tick_t now = vlc_tick_now();
+        const vlc_tick_t deadline = priv->overlay.background_start
+                                  + (next - VLC_TICK_0) - BD_BACKGROUND_INTERVAL;
+        if (now >= deadline)
+        {
+            bluraySendBackgroundImage(priv->p_obj, priv->p_dst_out, priv->overlay.p_video_es, next);
+            priv->overlay.next_background_pts = next + BD_BACKGROUND_INTERVAL;
+            /* Resume pacing from now after a pause or a late demux iteration. */
+            if (now - deadline >= BD_BACKGROUND_INTERVAL)
+                priv->overlay.background_start += now - deadline;
+        }
+    }
+    vlc_mutex_unlock(&priv->lock);
+}
+
 static int blurayDemux(demux_t *p_demux)
 {
     demux_sys_t *p_sys = p_demux->p_sys;
@@ -3072,6 +3117,7 @@ static int blurayDemux(demux_t *p_demux)
         if (!p_sys->b_menu) {
             return VLC_DEMUXER_EOF;
         }
+        blurayContinueBackground(p_sys->p_out);
         return VLC_DEMUXER_SUCCESS;
     }
 
