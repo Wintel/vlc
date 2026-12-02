@@ -1446,6 +1446,13 @@ static int bluray_esOutControl(es_out_t *p_out, input_source_t *in, int i_query,
         {
             int i_plane = va_arg(args, int);
             subpicture_t *p_pic = va_arg(args, subpicture_t *);
+            const demux_t *demux = esout_priv->priv;
+            const demux_sys_t *sys = demux->p_sys;
+            /* A still top menu may never send a TS block to retire the
+             * previous playlist's streams. Release them before selecting
+             * the video output for the overlay. */
+            if (sys->cur_title == 0 && !sys->p_pl_info)
+                bluray_esOutDeleteNonReusedESUnlocked(p_out);
             if(!esout_priv->overlay.p_video_es)
             {
                 es_format_t fmt;
